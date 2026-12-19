@@ -7,6 +7,20 @@ This repository contains:
 - **Rust implementation** (repository root) — the actively developed, high-performance version. Uses [`egui`/`eframe`](https://github.com/emilk/egui) for the UI, [`rayon`](https://github.com/rayon-rs/rayon) for parallel pixel rendering, and [`rug`](https://crates.io/crates/rug) (GMP/MPFR/MPC) for arbitrary-precision deep-zoom rendering.
 - **[`prototype/`](prototype/)** — the original Python prototype (matplotlib + Numba + mpmath), kept for reference.
 
+## What am I looking at?
+
+The classic Collatz conjecture iterates, for a positive integer *n*: halve it if even, or apply `3n+1` if odd, and asks whether this always reaches 1.
+
+To turn that into a fractal, the two integer branches are replaced by a single formula that agrees with them on the real axis but is defined for any complex number *z*, using `cos(πz)` to smoothly switch between the "even" and "odd" case (it is `+1` on even integers, `-1` on odd ones):
+
+```
+z ↦ 0.25 + z − (0.25 + 0.5·z)·cos(πz) + correction term
+```
+
+(the `correction term` keeps every integer a fixed point of the map, matching the original conjecture's behavior at those points.) This repository renders the "shortcut" variant, which combines the halving and `3n+1` steps.
+
+Each pixel represents a starting value *z* in the complex plane. The app iterates the map up to 60 times and colors the pixel by *how fast* the iterate escapes to infinity — the same escape-time technique used for the Mandelbrot set. Points that converge to the map's small inner fixed point (not infinity) are painted black. Zooming far enough in reveals self-similar detail at every scale, which is why the deep-zoom mode switches from ordinary 64-bit floats to arbitrary-precision arithmetic.
+
 ## Features
 
 - Real-time rendering of the Collatz-map fractal at interactive frame rates
@@ -36,4 +50,4 @@ pipenv run python frac.py
 
 ## Releases
 
-Pushing a git tag (e.g. `v1.0.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds release binaries for Linux, macOS and Windows and attaches them to a GitHub Release.
+Pushing a git tag (e.g. `v1.0.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds release binaries for Linux and macOS and attaches them to a GitHub Release.
