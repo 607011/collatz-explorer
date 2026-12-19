@@ -1,0 +1,9 @@
+/target
+
+# Python prototype
+prototype/__pycache__/
+prototype/*.pyc
+prototype/.venv/
+
+# Saved fractal snapshots
+/Collatz_*.png
