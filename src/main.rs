@@ -2,6 +2,7 @@ mod app;
 mod colormap;
 mod fractal;
 mod fractal_mp;
+mod gpu;
 mod render;
 mod render_mp;
 

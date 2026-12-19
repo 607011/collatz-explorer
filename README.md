@@ -7,7 +7,7 @@ An interactive explorer for the Collatz-map fractal on the complex plane, with r
 
 This repository contains:
 
-- **Rust implementation** (repository root) — the actively developed, high-performance version. Uses [`egui`/`eframe`](https://github.com/emilk/egui) for the UI, [`rayon`](https://github.com/rayon-rs/rayon) for parallel pixel rendering, and [`rug`](https://crates.io/crates/rug) (GMP/MPFR/MPC) for arbitrary-precision deep-zoom rendering.
+- **Rust implementation** (repository root) — the actively developed, high-performance version. Uses [`egui`/`eframe`](https://github.com/emilk/egui) for the UI, [`wgpu`](https://github.com/gfx-rs/wgpu) (Metal on Apple Silicon) with a [`rayon`](https://github.com/rayon-rs/rayon)-parallel CPU fallback for the fast preview rendering, and [`rug`](https://crates.io/crates/rug) (GMP/MPFR/MPC) for arbitrary-precision deep-zoom rendering.
 - **[`prototype/`](prototype/)** — the original Python prototype (matplotlib + Numba + mpmath), kept for reference.
 
 ## What am I looking at?
@@ -26,12 +26,15 @@ Each pixel represents a starting value *z* in the complex plane. The app iterate
 
 ## Features
 
+- GPU-accelerated rendering via `wgpu` (Metal on Apple Silicon), with an automatic CPU fallback if no compatible GPU is found
 - Real-time rendering of the Collatz-map fractal at interactive frame rates
 - Double-click to zoom in, double-right-click to zoom out, drag to zoom into a rectangle
 - Six selectable colormaps (inferno, magma, plasma, viridis, cividis, turbo)
 - Automatic switch to arbitrary-precision arithmetic for deep zooms beyond `f64` precision
 - Save the current view as a PNG (`S` key)
 - Reset to the initial view (`R` key), cycle precision mode (`P` key)
+
+The status overlay shows which backend rendered the current view (`mode=wgpu (f32, GPU)`, `mode=float64+rayon`, or `mode=gmp/mpfr (… dps)` for deep zoom). The GPU path uses 32-bit floats, which is plenty for the fractal's visible structure; once a zoom gets deep enough to need more precision than `f32` (or `f64`) can offer, rendering automatically moves to the CPU-based arbitrary-precision path.
 
 ## Building and running
 

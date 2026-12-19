@@ -1,5 +1,6 @@
 use crate::colormap::{build_colormap_array, COLORMAP_OPTIONS, DEFAULT_COLORMAP};
 use crate::fractal_mp::bits_for_digits;
+use crate::gpu::GpuContext;
 use crate::{render, render_mp};
 use eframe::egui;
 use rug::Float;
@@ -12,11 +13,17 @@ use std::time::Instant;
 const STORE_PREC: u32 = 2048;
 const ROWS_PER_STEP: usize = 24;
 const ZOOM_FACTOR: f64 = 0.5;
+// Auto-mode thresholds on pixel_step (re_range / width) for switching
+// rendering backend as the view gets deeper: GPU (f32) -> CPU (f64) -> GMP
+// (arbitrary precision). Each is set with headroom above where that
+// backend's numeric type actually runs out of precision (~1.2e-7 relative
+// for f32, ~2.2e-16 for f64, for values of order 1).
+const GPU_PIXEL_STEP: f64 = 1e-6;
 const DEEP_ZOOM_PIXEL_STEP: f64 = 1e-14;
 const MP_DPS_PADDING: u32 = 20;
 const MP_DPS_MIN: u32 = 50;
 const MP_DPS_MAX: u32 = 500;
-const PRECISION_MODES: [&str; 3] = ["auto", "float", "mp"];
+const PRECISION_MODES: [&str; 4] = ["auto", "gpu", "cpu", "mp"];
 
 const RESOLUTION: f64 = 1920.0 * 1080.0;
 const ASPECT_RATIO: f64 = 21.0 / 9.0;
@@ -35,7 +42,6 @@ pub struct FractalApp {
     height: usize,
     aspect_ratio: f64,
     precision_mode: usize,
-    use_arbitrary_precision: bool,
     current_dps: u32,
     colormap_name: String,
     cmap_cache: HashMap<String, Vec<[u8; 3]>>,
@@ -51,6 +57,8 @@ pub struct FractalApp {
     drag_start_screen: Option<egui::Pos2>,
     drag_current_screen: Option<egui::Pos2>,
     last_canvas_size: (usize, usize),
+    gpu: Option<Arc<GpuContext>>,
+    last_backend: &'static str,
 }
 
 impl Default for FractalApp {
@@ -66,7 +74,6 @@ impl Default for FractalApp {
             height: initial_height,
             aspect_ratio: initial_width as f64 / initial_height as f64,
             precision_mode: 0,
-            use_arbitrary_precision: false,
             current_dps: MP_DPS_MIN,
             colormap_name: DEFAULT_COLORMAP.to_string(),
             cmap_cache: HashMap::new(),
@@ -82,6 +89,8 @@ impl Default for FractalApp {
             drag_start_screen: None,
             drag_current_screen: None,
             last_canvas_size: (initial_width, initial_height),
+            gpu: pollster::block_on(GpuContext::new()).map(Arc::new),
+            last_backend: "cpu",
         };
         for name in COLORMAP_OPTIONS {
             app.cmap_cache.insert(name.to_string(), build_colormap_array(name));
@@ -124,19 +133,38 @@ impl FractalApp {
         true
     }
 
-    fn update_precision_mode(&mut self, pixel_step: &Float) {
-        self.use_arbitrary_precision = match PRECISION_MODES[self.precision_mode] {
-            "mp" => true,
-            "float" => false,
-            _ => pixel_step.to_f64() < DEEP_ZOOM_PIXEL_STEP,
+    /// Picks the rendering backend ("gpu", "cpu" or "mp") for the given
+    /// pixel step, honoring an explicit precision_mode override, falling
+    /// back from "gpu" to "cpu" when no GPU context is available, and
+    /// updating current_dps for the "mp" case.
+    fn select_backend(&mut self, pixel_step: &Float) -> &'static str {
+        let step = pixel_step.to_f64();
+        let mut backend = match PRECISION_MODES[self.precision_mode] {
+            "gpu" => "gpu",
+            "cpu" => "cpu",
+            "mp" => "mp",
+            _ => {
+                if step < DEEP_ZOOM_PIXEL_STEP {
+                    "mp"
+                } else if step < GPU_PIXEL_STEP {
+                    "cpu"
+                } else {
+                    "gpu"
+                }
+            }
         };
-        if self.use_arbitrary_precision {
+        if backend == "gpu" && self.gpu.is_none() {
+            backend = "cpu";
+        }
+
+        if backend == "mp" {
             let neg_log10 = -pixel_step.clone().log10();
             let target_dps = neg_log10.ceil().to_f64() as i64 + MP_DPS_PADDING as i64;
             self.current_dps = target_dps.clamp(MP_DPS_MIN as i64, MP_DPS_MAX as i64) as u32;
         } else {
             self.current_dps = MP_DPS_MIN;
         }
+        backend
     }
 
     fn start_render(&mut self) {
@@ -150,22 +178,23 @@ impl FractalApp {
         self.done_message.clear();
 
         let pixel_step = self.re_range.clone() / self.width as u32;
-        self.update_precision_mode(&pixel_step);
+        let backend = self.select_backend(&pixel_step);
+        self.last_backend = backend;
 
         let (x_min, x_max, y_min, y_max) = self.bounds();
         let width = self.width;
         let height = self.height;
         let cmap = self.cmap().to_vec();
-        let use_mp = self.use_arbitrary_precision;
         let dps = self.current_dps;
         let render_token = Arc::clone(&self.render_token);
+        let gpu = if backend == "gpu" { self.gpu.clone() } else { None };
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
         thread::spawn(move || {
             let started = Instant::now();
-            if use_mp {
+            if backend == "mp" {
                 let bits = bits_for_digits(dps);
                 let x_min = Float::with_val(bits, &x_min);
                 let x_max = Float::with_val(bits, &x_max);
@@ -182,6 +211,14 @@ impl FractalApp {
                         return;
                     }
                     y = end_y;
+                }
+            } else if let Some(gpu) = gpu {
+                let data = gpu.render_full(width, height, x_min.to_f64() as f32, x_max.to_f64() as f32, y_min.to_f64() as f32, y_max.to_f64() as f32, &cmap);
+                if render_token.load(Ordering::SeqCst) != token {
+                    return;
+                }
+                if tx.send(RenderMsg::Rows { start_y: 0, data }).is_err() {
+                    return;
                 }
             } else {
                 let x_min = x_min.to_f64();
@@ -272,10 +309,10 @@ impl FractalApp {
         } else {
             format!("Rendering... {:.1}%", 100.0 * self.current_y as f64 / self.height as f64)
         };
-        let mode = if self.use_arbitrary_precision {
-            format!("mode=gmp/mpfr ({} dps)", self.current_dps)
-        } else {
-            "mode=float64+rayon".to_string()
+        let mode = match self.last_backend {
+            "mp" => format!("mode=gmp/mpfr ({} dps)", self.current_dps),
+            "gpu" => "mode=wgpu (f32, GPU)".to_string(),
+            _ => "mode=float64+rayon".to_string(),
         };
         format!(
             "{progress}\ncenter=({:.12}, {:.12})\nrange={:.12}\ncolormap={}\nprecision={} | {mode}",
